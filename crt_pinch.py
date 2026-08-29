@@ -272,6 +272,118 @@ def soft_inside(limit, coord, edge):
     return np.clip((limit - np.abs(coord)) / edge + 0.5, 0.0, 1.0)
 
 
+def bilinear(img, x, y):
+    """Sample a 2-D array at float pixel coordinates. Ten lines, no scipy."""
+    h, w = img.shape
+    fx, fy = np.floor(x), np.floor(y)
+    ax, ay = (x - fx).astype(np.float32), (y - fy).astype(np.float32)
+    x0 = np.clip(fx.astype(np.int32), 0, w - 1)
+    y0 = np.clip(fy.astype(np.int32), 0, h - 1)
+    x1 = np.clip(x0 + 1, 0, w - 1)
+    y1 = np.clip(y0 + 1, 0, h - 1)
+    top = img[y0, x0] * (1.0 - ax) + img[y0, x1] * ax
+    bot = img[y1, x0] * (1.0 - ax) + img[y1, x1] * ax
+    return top * (1.0 - ay) + bot * ay
+
+
+class Source:
+    """
+    An input video, played inside a rectangle of *signal* space — so the fault,
+    the pincushion and the glass act on the picture exactly as they act on the
+    grid, and it pinches and bows along with everything else rather than sitting
+    flat on top of it.
+
+    It is reduced to luminance on the way in. `inten` is single-channel and the
+    phosphor colour is applied to it at the end of frame(), so a picture added
+    here comes out the colour of the tube for nothing, halation and all. The
+    weights are the NTSC ones on gamma-encoded values, which is precisely the
+    luma a monochrome set was fed by a colour broadcast.
+    """
+
+    LUMA = np.array([0.299, 0.587, 0.114], np.float32)
+
+    def __init__(self, cfg):
+        import imageio_ffmpeg
+
+        self.reader = imageio_ffmpeg.read_frames(cfg.source)
+        meta = next(self.reader)
+        self.sw, self.sh = meta["size"]
+        self.fps = meta["fps"]
+        self.duration = meta.get("duration") or 0.0
+
+        # the window: --source-scale is the half-height, the way --fill is, and
+        # the width follows from the source's own aspect, so there is nothing to
+        # decide about letterboxing
+        self.x, self.y = cfg.source_x, cfg.source_y
+        self.hv = cfg.source_scale
+        self.hu = self.hv * self.sw / self.sh
+        self.margin = cfg.source_margin
+        self.bright = cfg.source_bright
+        self.gamma = cfg.source_gamma
+
+        # box-filter down to roughly the size the window occupies on screen
+        # before any bilinear runs: this is minification, and bilinear alone
+        # crawls and shimmers under the fault
+        # signal space is square, so one unit is height/2 pixels wide either
+        # way and the window comes out hu * height pixels across
+        want = max(1.0, self.hu * cfg.height)
+        self.reduce = max(1, int(self.sw // want))
+
+        self.index = -1
+        self.luma = np.zeros((1, 1), np.float32)
+        if not self._advance():
+            sys.exit(f"{cfg.source}: no frames")
+
+    def _advance(self):
+        """Pull one frame. Holds the last one once the source runs out."""
+        try:
+            raw = next(self.reader)
+        except StopIteration:
+            return False
+        rgb = np.frombuffer(raw, np.uint8).reshape(self.sh, self.sw, 3)
+        y = (rgb.astype(np.float32) / 255.0) @ self.LUMA
+        if self.gamma != 1.0:
+            y **= self.gamma                      # sit the blacks back down
+        f = self.reduce
+        if f > 1:
+            hh, ww = y.shape[0] // f * f, y.shape[1] // f * f
+            y = y[:hh, :ww].reshape(hh // f, f, ww // f, f).mean((1, 3))
+        self.luma = y.astype(np.float32)
+        self.index += 1
+        return True
+
+    def seek(self, t):
+        """Advance to the frame covering output time `t`, chosen by timestamp
+        rather than by count, so a forced --fps cannot drift against the audio."""
+        want = int(t * self.fps)
+        while self.index < want and self._advance():
+            pass
+
+    def clear(self, u, v, gain, w):
+        """How much of the grid to take out behind the picture, 0..1."""
+        return (soft_inside(self.hu + self.margin, u - self.x, w / gain)
+                * soft_inside(self.hv + self.margin, v - self.y, w))
+
+    def sample(self, u, v, gain, w):
+        """Look the picture up in signal space. Only the pixels inside the
+        window are touched, which is most of the cost of the whole feature."""
+        out = np.zeros_like(u)
+        edge = w / gain
+        inside = ((np.abs(u - self.x) < self.hu + edge)
+                  & (np.abs(v - self.y) < self.hv + w))
+        if not inside.any():
+            return out
+
+        uu, vv = u[inside], v[inside]
+        h, sw = self.luma.shape
+        px = (uu - (self.x - self.hu)) / (2.0 * self.hu) * (sw - 1)
+        py = (vv - (self.y - self.hv)) / (2.0 * self.hv) * (h - 1)
+        out[inside] = bilinear(self.luma, px, py) * (
+            soft_inside(self.hu, uu - self.x, edge[inside])
+            * soft_inside(self.hv, vv - self.y, w))
+        return out
+
+
 class Tube:
     """Static per-resolution geometry, built once and reused for every frame."""
 
@@ -286,21 +398,35 @@ class Tube:
         sy = (np.arange(H, dtype=np.float32) + 0.5) / H * 2.0 - 1.0
         SX, SY = np.meshgrid(sx, sy)
 
+        # the glass aperture, as a superellipse: se == 1 exactly at the edge
+        hu, hv = half - cfg.inset, 1.0 - cfg.inset
+        se = np.abs(SX / hu) ** cfg.corner + np.abs(SY / hv) ** cfg.corner
+
+        # the faceplate is a lens. Rounded corners mean curved glass, and curved
+        # glass magnifies what sits behind it near the rim — flat through the
+        # middle, rising fast at the edge, which is what se**2 gives. Refraction
+        # happens on the way out of the tube, so it is applied before the yoke's
+        # pincushion is undone; the two are separate causes and compound. Only
+        # the coordinates move, never the aperture, so the bezel opening stays
+        # put while the picture behind it swims. Square corners are for
+        # compositing a flat plate, so they get none of this.
+        k = 1.0
+        if not cfg.square_corners:
+            k = 1.0 - cfg.lens * np.clip(se, 0.0, 1.0) ** 2
+        LX, LY = SX * k, SY * k
+
         # tube geometry: gentle pincushion, so the raster bows the way glass does
-        self.TX = (SX * (1.0 + cfg.pincushion * SY**2)).astype(np.float32)
-        self.TY = (SY * (1.0 + cfg.pincushion * (SX / half) ** 2)).astype(np.float32)
+        self.TX = (LX * (1.0 + cfg.pincushion * LY**2)).astype(np.float32)
+        self.TY = (LY * (1.0 + cfg.pincushion * (LX / half) ** 2)).astype(np.float32)
 
         # glass: the screen aperture, everything outside it is bezel-black. Square
         # corners keep the picture in the frame corners for compositing; the 4:3
         # side bars are part of the aperture either way.
         px = 2.0 / H
-        hu, hv = half - cfg.inset, 1.0 - cfg.inset
         if cfg.square_corners:
             self.glass = (soft_inside(hu, SX, px) * soft_inside(hv, SY, px))
         else:
-            n = cfg.corner
-            se = np.abs(SX / hu) ** n + np.abs(SY / hv) ** n
-            self.glass = np.clip((1.0 - se) / (n * px) + 0.5, 0.0, 1.0)
+            self.glass = np.clip((1.0 - se) / (cfg.corner * px) + 0.5, 0.0, 1.0)
         self.glass = self.glass.astype(np.float32)
 
         r = np.sqrt((SX / half) ** 2 + SY**2)
@@ -327,6 +453,7 @@ class Tube:
 
         # text, laid out in signal space so the fault warps it like everything else
         self.blocks = [TextBlock(s, cfg.period) for s in text_specs(cfg)]
+        self.source = cfg.src
 
     def frame(self, phase):
         """Render one frame; phase 0..1 is one full traverse of the screen."""
@@ -359,6 +486,16 @@ class Tube:
         for b in self.blocks:
             if b.box:                            # clear the grid out behind the text
                 inten *= 1.0 - b.clear(u, v, gain, w)
+
+        # the picture goes down over the cleared grid, then the boxes clear a
+        # second time so a caption stays legible against arbitrary footage
+        if self.source is not None:
+            inten *= 1.0 - self.source.clear(u, v, gain, w)
+            inten += self.source.sample(u, v, gain, w) * self.source.bright
+            for b in self.blocks:
+                if b.box:
+                    inten *= 1.0 - b.clear(u, v, gain, w)
+
         for b in self.blocks:
             inten += b.sample(u, v, phase) * b.bright
 
@@ -393,24 +530,42 @@ class Tube:
 
 def encode(cfg):
     tube = Tube(cfg)
-    frames = int(round(cfg.fps * cfg.period))
-    ff = subprocess.Popen(
-        [cfg.ffmpeg, "-y", "-loglevel", "error",
-         "-f", "rawvideo", "-pix_fmt", "rgb24",
-         "-s", f"{cfg.width}x{cfg.height}", "-r", str(cfg.fps), "-i", "-",
-         "-an", "-c:v", "libx264", "-preset", "slow", "-crf", str(cfg.crf),
-         "-pix_fmt", "yuv420p", "-movflags", "+faststart", cfg.output],
-        stdin=subprocess.PIPE,
-    )
+
+    # length and roll rate are separate: the output runs for --duration, and the
+    # fault takes --period to cross the screen however long the output is. With
+    # no source the two are the same number and this is the old arithmetic.
+    frames = int(round(cfg.fps * cfg.duration))
+    cycle = int(round(cfg.fps * cfg.period))
+    if cfg.source and abs(cfg.duration / cfg.period - round(cfg.duration / cfg.period)) > 1e-6:
+        print(f"  note: {cfg.duration:g}s is not a whole number of {cfg.period:g}s "
+              f"cycles, so the ends will not match", file=sys.stderr)
+
+    audio = bool(cfg.source and cfg.audio)
+    cmd = [cfg.ffmpeg, "-y", "-loglevel", "error",
+           "-f", "rawvideo", "-pix_fmt", "rgb24",
+           "-s", f"{cfg.width}x{cfg.height}", "-r", "%.10g" % cfg.fps, "-i", "-"]
+    if audio:
+        cmd += ["-i", cfg.source]
+    cmd += ["-c:v", "libx264", "-preset", "slow", "-crf", str(cfg.crf),
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
+    # "?" on the audio stream so a silent source is not an error, and -t rather
+    # than -shortest so audio running past the end is trimmed without audio
+    # running short cutting the picture off
+    cmd += (["-map", "0:v:0", "-map", "1:a:0?", "-c:a", cfg.audio_codec,
+             "-t", f"{cfg.duration:.6f}"] if audio else ["-an"])
+    ff = subprocess.Popen(cmd + [cfg.output], stdin=subprocess.PIPE)
+
     for n in range(frames):
-        ff.stdin.write(tube.frame(n / frames).tobytes())
+        if tube.source is not None:
+            tube.source.seek(n / cfg.fps)
+        ff.stdin.write(tube.frame(n / cycle).tobytes())
         if n % 20 == 0:
             print(f"\r  frame {n + 1}/{frames}", end="", file=sys.stderr, flush=True)
     ff.stdin.close()
     if ff.wait() != 0:
         sys.exit("ffmpeg failed")
-    print(f"\r  wrote {cfg.output} ({frames} frames, {cfg.period:g}s loop)   ",
-          file=sys.stderr)
+    how = f"{cfg.duration:g}s" if cfg.source else f"{cfg.period:g}s loop"
+    print(f"\r  wrote {cfg.output} ({frames} frames, {how})   ", file=sys.stderr)
 
 
 def still(cfg):
@@ -421,6 +576,8 @@ def still(cfg):
          "-frames:v", "1", cfg.still],
         stdin=subprocess.PIPE,
     )
+    if tube.source is not None:
+        tube.source.seek(cfg.still_phase * cfg.period)
     ff.stdin.write(tube.frame(cfg.still_phase).tobytes())
     ff.stdin.close()
     if ff.wait() != 0:
@@ -436,7 +593,10 @@ def main():
     p.add_argument("-o", "--output", default="crt_pinch.mp4")
     p.add_argument("--width", type=int, default=1920)
     p.add_argument("--height", type=int, default=1080)
-    p.add_argument("--fps", type=int, default=60)
+    p.add_argument("--fps", type=float, default=None,
+                   help="default 60, or the source's frame rate with --source. "
+                        "Fractional rates are kept as they are: rounding 29.97 to "
+                        "30 walks the picture 0.1%% away from the sound")
     p.add_argument("--period", type=float, default=16.0,
                    help="seconds to travel one screen height (= seamless loop length)")
     p.add_argument("--direction", type=float, default=1.0, help="1 = up, -1 = down")
@@ -451,6 +611,9 @@ def main():
     p.add_argument("--fill", type=float, default=0.93, help="grid height / screen height")
     p.add_argument("--inset", type=float, default=0.012, help="glass edge inset")
     p.add_argument("--corner", type=float, default=8.0, help="screen corner squareness")
+    p.add_argument("--lens", type=float, default=0.02,
+                   help="how much the curved faceplate magnifies near the rim; "
+                        "no effect with --square-corners (default 0.02)")
     p.add_argument("--square-corners", action="store_true",
                    help="no rounded black corners; picture reaches the frame corners")
     p.add_argument("--overscan", type=float, default=1.25, help="raster size / screen size")
@@ -490,12 +653,47 @@ def main():
                    help="text only, on a bare raster")
     p.add_argument("--cursor", action=TextFlag, help="blinking block cursor")
     p.add_argument("--cursor-hz", type=float, action=TextOpt, help="default 1.7")
+    p.add_argument("--source",
+                   help="video to play on the tube, inside the grid")
+    p.add_argument("--source-scale", type=float, default=0.55,
+                   help="picture half-height as a fraction of screen height "
+                        "(default 0.55)")
+    p.add_argument("--source-x", type=float, default=0.0,
+                   help="offset right, in [-1,1] (default 0)")
+    p.add_argument("--source-y", type=float, default=0.0,
+                   help="offset down, in [-1,1] (default 0)")
+    p.add_argument("--source-bright", type=float, default=1.0,
+                   help="picture level. Above 1 the highlights clip into the "
+                        "bloom, the way they do on a set driven hard (default 1)")
+    p.add_argument("--source-gamma", type=float, default=1.0,
+                   help="contrast on the picture before it reaches the beam. "
+                        "Above 1 crushes the blacks back down, which a solid "
+                        "picture needs because its halation lifts them (default 1)")
+    p.add_argument("--source-margin", type=float, default=0.03,
+                   help="gap cleared in the grid around the picture (default 0.03)")
+    p.add_argument("--no-audio", dest="audio", action="store_false",
+                   help="drop the source's audio instead of copying it through")
+    p.add_argument("--audio-codec", default="copy",
+                   help="what to do with the audio. 'copy' keeps it untouched, "
+                        "but camera PCM lands in the MP4 as ipcm, which not "
+                        "every editor reads — 'aac' if yours does not")
+    p.add_argument("--duration", type=float, default=None,
+                   help="output length in seconds (default: the source's length, "
+                        "or --period with no source)")
     p.add_argument("--crf", type=int, default=14)
     p.add_argument("--pillarbox", action="store_true", help="4:3 picture, black sides")
     p.add_argument("--still", help="render a single PNG instead of a video")
     p.add_argument("--still-phase", type=float, default=0.5)
     cfg = p.parse_args()
     cfg.ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+
+    # the source decides the frame rate and the length unless told otherwise, so
+    # that copied audio cannot drift and nothing has to be trimmed by hand
+    cfg.src = Source(cfg) if cfg.source else None
+    if cfg.fps is None:
+        cfg.fps = cfg.src.fps if cfg.src else 60.0
+    if cfg.duration is None:
+        cfg.duration = (cfg.src.duration if cfg.src else 0.0) or cfg.period
 
     still(cfg) if cfg.still else encode(cfg)
 

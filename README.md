@@ -7,7 +7,10 @@ simulated tube, with a **pinch**: a band where the horizontal scan amplitude
 collapses, rolling slowly up the screen. It is what a monitor does when ripple
 gets into the supply rail feeding the horizontal output stage.
 
-Output is a seamless loop, for use as B-roll, title cards and transitions.
+Output is a seamless loop, for use as B-roll, title cards and transitions. Point
+it at a video with `--source` and it becomes a *treatment* instead: the clip
+plays on the tube, tinted to the phosphor, pinching and bowing with the rest of
+the picture.
 
 ## Install
 
@@ -85,6 +88,13 @@ sits lower here than the other two and leans blue, and only the cores reach
 white — and go faintly warm doing it, the way the blue half of the phosphor
 saturates first on a set driven hard.
 
+Green holds **footage** better than amber does. P31's trace is
+`(0.33, 1.0, 0.40)`, so a picture's detail rides mostly on one channel with the
+other two well clear of clipping, and objects stay separated. Amber's
+`(1.0, 0.545, 0.13)` has red pinned at full across the whole picture, so
+anything from the midtones up loses its red separation and flattens toward a
+single sepia. Worth knowing before cutting between the two.
+
 Each entry in the `PHOSPHORS` table at the top of the script carries four
 colours — unlit glass, trace, the shift added where the beam is driven past
 full, and the halation tint — so switching moves the whole tube together
@@ -127,6 +137,59 @@ Blocks are independent, and every `--text-box` is cleared before any characters
 are laid down — so a box belonging to one block can never rub out a neighbour's
 text, however much they overlap.
 
+### Footage on the tube
+
+`--source` plays a video inside the grid, so the tool works as a *treatment* and
+not only as B-roll — archive clips for flashbacks, an inset over a title, an
+intro that looks like it came off a monitor.
+
+```sh
+./venv/bin/python crt_pinch.py -o treated.mp4 --source clip.mp4 \
+    --source-scale 0.5 --text 'ARCHIVE\nFOOTAGE' --text-size 0.055 \
+    --text-y 0.40 --text-box
+```
+
+The picture lives in **signal space**, in a rectangle the fault reaches like
+everything else — so it pinches, rolls, bows with the pincushion, sits under the
+scanlines and brightens with the beam current, and the grid around it is cleared
+to make room. That is most of a CRT compositing stack that would otherwise be
+rebuilt by hand in an NLE.
+
+It is reduced to luminance on the way in, which is what makes it come out the
+colour of the phosphor: the pipeline is single-channel right up to the last few
+lines, so the picture is tinted by the same table that tints the traces, with
+the same halation and the same shift towards white at the top of the range. The
+weights are the NTSC ones, on gamma-encoded values — the luma a monochrome set
+was actually fed by a colour broadcast. `--source-bright` above `1` pushes the
+highlights past the clip point and into the bloom, the way they go on a set
+driven hard.
+
+**Length and roll rate are separate.** The output runs for `--duration`, which
+defaults to the source's own length; `--period` still means the time the fault
+takes to cross the screen, so the roll doesn't speed up because the clip is
+short. A clip is only seamless end-to-end if its length is a whole number of
+periods, and you get a note on stderr when it isn't.
+
+**Turn the glow down for footage.** `--glow` is tuned for thin traces; a solid
+picture generates far more halation than a grid line does, and at the default it
+floods the window and blows the highlights out. Around `0.24` with
+`--source-gamma 1.7` gives a picture that still reads as objects:
+
+```sh
+./venv/bin/python crt_pinch.py -o treated.mp4 --source clip.mp4 \
+    --period 2 --source-scale 0.75 --glow 0.24 --source-gamma 1.7
+```
+
+The blacks stop at the unlit glass rather than going to black, which is right —
+an unlit CRT is grey, and nothing on it can be darker than the tube is off.
+
+Audio is copied through untouched. Camera PCM is legal in an MP4 but lands there
+as `ipcm`, which not every editor reads; `--audio-codec aac` if yours does not.
+Frame rate follows the source unless `--fps` says otherwise, and **fractional
+rates are kept** — rounding 29.97 to 30 walks the picture 0.1% away from the
+sound, which is six frames over a ten-minute cut. A forced rate picks source
+frames by timestamp for the same reason.
+
 ### Rendering GIFs
 
 Render GIFs from **their own grain-free pass** at the target resolution. Film
@@ -158,8 +221,9 @@ don't downscale.
 |---|---|---|
 | `-o`, `--output` | `crt_pinch.mp4` | Output video path |
 | `--width` / `--height` | `1920` / `1080` | Output resolution |
-| `--fps` | `60` | Frame rate |
+| `--fps` | source, else `60` | Frame rate |
 | `--period` | `16` | Seconds to travel one screen height (= loop length) |
+| `--duration` | source, else `--period` | Output length in seconds |
 | `--direction` | `1` | `1` rolls up, `-1` rolls down |
 | `--start` | `0` | How far into the cycle the loop begins, `0`–`1`. `0` opens with the band across the middle, `0.5` opens with it at the top and bottom edges |
 | `--phosphor` | `amber` | `amber` (P3), `green` (P31) or `white` (P4) |
@@ -174,6 +238,7 @@ don't downscale.
 | `--overscan` | `1.25` | Raster size / screen size |
 | `--inset` | `0.012` | Thin dark border around the picture; `0` removes it |
 | `--corner` | `8.0` | Corner squareness of the glass aperture |
+| `--lens` | `0.02` | How much the curved faceplate magnifies near the rim. No effect with `--square-corners` |
 | `--square-corners` | off | Picture fills the frame corners, no rounded black |
 | `--pillarbox` | off | 4:3 picture with black sides |
 | `--scanlines` | `280` | Visible raster lines. Raise for a higher-res-looking monitor |
@@ -202,12 +267,28 @@ don't downscale.
 | `--cursor` | off | Blinking block cursor after the last line |
 | `--cursor-hz` | `1.7` | Blink rate, snapped so it stays loop-seamless |
 
+### Source flags
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--source` | none | Video to play on the tube, inside the grid |
+| `--source-scale` | `0.55` | Picture half-height as a fraction of screen height; the width follows the source's aspect |
+| `--source-x` / `--source-y` | `0` / `0` | Offset from centre, in `[-1,1]`; `+y` is down |
+| `--source-bright` | `1.0` | Picture level. Above `1` the highlights clip into the bloom |
+| `--source-gamma` | `1.0` | Contrast on the picture. Above `1` crushes the blacks back down |
+| `--source-margin` | `0.03` | Gap cleared in the grid around the picture |
+| `--no-audio` | — | Drop the source's audio instead of copying it through |
+| `--audio-codec` | `copy` | `aac` if your editor will not read the copied stream |
+
 ## How it works
 
 Nothing is warped from a source bitmap. Every pixel is evaluated analytically,
 so the output is sharp at any resolution. Per frame:
 
-1. Screen pixels map through a mild **pincushion** into tube coordinates.
+1. Screen pixels refract through the **curved faceplate**, then map through a
+   mild **pincushion** into tube coordinates. Two separate causes — refraction
+   in the glass on the way out, deflection error in the yoke on the way in —
+   so they compound, in that order.
 2. The **fault profile** `f` is an oscillation under a bi-gaussian window,
    evaluated at each pixel's distance from the travelling band. Wrapped copies
    are summed so it comes out exactly periodic — that is what makes the loop
@@ -220,6 +301,8 @@ so the output is sharp at any resolution. Per frame:
    compressed the region is.
 5. Text is sampled from the glyph page at those same signal-space coordinates,
    so the fault warps it like everything else, then it is added to the beam.
+   A `--source` video is sampled from the same coordinates, into a rectangle
+   the grid has been cleared out of.
 6. Scanline structure, beam-current bloom in the compressed band, halation,
    vignette, rounded glass and grain go on last.
 
@@ -246,6 +329,14 @@ the code.
 
 - **The grid must stay finite.** With an infinite grid, narrowing the scan drags
   *extra* columns in from off-screen — the opposite of a pinch.
+- **The lens moves coordinates, never the aperture.** Refraction is applied to
+  `TX`/`TY`; the glass mask is built from `SX`/`SY` and stays where it is. That
+  is the physical arrangement — the bezel opening does not move, the picture
+  behind it does — and getting it backwards makes the whole frame breathe.
+- **A scaled-down source is minified, and bilinear alone crawls.** Box-filter
+  the frame down to roughly the window's size on screen first, then interpolate
+  for the sub-pixel warp. Straight bilinear shimmers along the scanlines as the
+  fault passes.
 - **The tube overscans**, deliberately. Without it the pinch pulls the raster
   edge into view and takes black bites out of the sides of the picture. Real
   sets overscan; so does this one.
